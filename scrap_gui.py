@@ -1,4 +1,5 @@
 import ctypes
+import sys
 import traceback
 
 def SetDPIAware():
@@ -21,14 +22,16 @@ import win32con
 from ntsecuritycon import FILE_APPEND_DATA
 from datetime import datetime
 from PIL import Image
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+from openpyxl import load_workbook
+from tkinter import filedialog, ttk
+from pathlib import Path
 import tkinter as tk
-from tkinter import messagebox, simpledialog
-import sys
-import reset_password
-from location_pool import BASE, WORKBOOK, check_availability, choose_location, read_config, read_codes, reset_locations
+from tkinter import messagebox
 from tkinter import font as tkfont
 from pywinauto import Application, Desktop
+
+BASE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 
 # ============================================================
 #  COLOR PALETTE
@@ -154,7 +157,7 @@ def is_red_bg(r, g, b):
 #  WINDOW HELPERS
 # ============================================================
 
-def WaitForMainForm(timeout=10):
+def WaitForMainForm(timeout=10, process=None):
     '''
     Detect the main form (TfrmMain) that appears after clicking Repair
     Note : TfrmMain is the main form class in Repair-Rev where the error code grid is located
@@ -163,7 +166,7 @@ def WaitForMainForm(timeout=10):
     start = time.time()
     while time.time() - start < timeout:
         for w in Desktop(backend="win32").windows(title_re=r"^Repair-Rev"):
-            if w.class_name() == "TfrmMain":
+            if w.class_name() == "TfrmMain" and (process is None or w.process_id() == process):
                 return w
         time.sleep(0.5)
     raise RuntimeError(f"Timeout {timeout}s: TfrmMain did not appear")
@@ -370,74 +373,64 @@ def FillDutyCombos(form, duty_code, reason_code, handling, duty_department, log_
 
     for idx, value, label in fields:
         if idx >= len(targets):
-            log_fn(f"  │  └ ✗ {label} index={idx} not found", RED_ERR)
-            continue
+            raise RuntimeError(f"{label} field missing")
 
         c = targets[idx][0]
-        log_fn(f"  │ [{label}] = '{value}'", BLUE)
-        try:
-            c.select(value)
-            log_fn(f"  │  └ ✓ Set via select()", GREEN)
-        except Exception:
-            try:
-                c.click_input()
-                time.sleep(0.1)
-                c.type_keys(value[:2])
-                time.sleep(0.1)
-                c.type_keys("{ENTER}")
-                log_fn(f"  │  └ ✓ Set via type_keys()", GREEN)
-            except Exception as e:
-                log_fn(f"  │  └ ✗ Failed: {e}", RED_ERR)
+        # The workbook and Repair-Rev may use different dash counts in Reason Code.
+        def normalized(text):
+            text = text.strip().casefold()
+            return text.replace("---", "--") if label == "Reason Code" else text
 
-def complete_repair(form, main_form, log_fn, *, test_mode):
-    if test_mode:
-        cancel = form.child_window(title_re=r"(?i)^&?Cancel$")
-        cancel.wait("visible enabled", timeout=3)
-        cancel.click()
-        form.wait_not("visible", timeout=5)
-        log_fn("TEST: Cancel clicked. Finish skipped. Location usage unchanged.", BLUE)
-        return
-    ClickOK(form)
-    form.wait_not('visible', timeout=5)
-    ClickFinish(main_form, log_fn)
+        matches = [i for i, item in enumerate(c.item_texts())
+                   if normalized(item) == normalized(value)]
+        if len(matches) != 1:
+            raise RuntimeError(f"Cannot uniquely match {label}: {value}")
+        c.select(matches[0])
+        if c.selected_index() != matches[0]:
+            raise RuntimeError(f"Could not set {label}: {value}")
+        log_fn(f"  {label}: {value}", BLUE)
+
+def complete_repair(form, log_fn, *, test_mode):
+    action = "Cancel" if test_mode else "OK"
+    button = form.child_window(title_re=rf"(?i)^&?{action}$")
+    button.wait("ready", timeout=3)
+    button.click()
+    log_fn(f"{action} clicked. Waiting for the repair dialog to close.", BLUE)
+    form.wait_not("visible", timeout=5)
 
 
-def ClickOK(form):
-    '''
-    Click the OK button on the form.
-    
-    '''
-    try:
-        form.child_window(title="OK", class_name="TBitBtn").click()
-        time.sleep(0.3)
-    except Exception as e:
-        raise
-
-def ClickFinish(main_form, log_fn):
-    for button in main_form.descendants():
-        if (button.class_name() == "TBitBtn" and button.window_text() == "Finish"
-                and button.is_visible() and button.is_enabled()):
-            button.click_input()
-            log_fn("Finish clicked. Checking for serial entry...", BLUE)
-            return
-    raise RuntimeError("Finish unavailable. Check Repair-Rev before retrying.")
-
-
-def repair_outcome(main, entry):
-    try:
-        main.wait_not("visible", timeout=6)
-        for control in (entry.child_window(title="Repair", class_name="TBitBtn", found_index=0),
-                        entry.child_window(class_name="TEdit", found_index=0)):
-            control.wait("ready", timeout=3)
-    except Exception:
-        return "CHECK REPAIR-REV", AMBER
-    return "REPAIR SUBMITTED", GREEN
+def read_repair_records(path):
+    columns = {
+        "A": "SN", "B": "PHENOMENON_VALUE", "D": "FAILURE_CODE",
+        "F": "LOCATION_CODE", "G": "DUTY_CODE", "H": "REASON_CODE",
+        "I": "HANDLING", "J": "DUTY_DEPARTMENT",
+    }
+    records = {}
+    with closing(load_workbook(path, read_only=True, data_only=True)) as book:
+        sheet = book["Record"]
+        for number, row in enumerate(sheet.iter_rows(min_row=4, max_col=10, values_only=True), 4):
+            values = ["" if v is None else str(v).strip() for v in row]
+            if not values[0]:
+                continue
+            record = {"DESCRIPTION": values[2]}
+            for col, key in columns.items():
+                value = values[ord(col) - ord("A")]
+                if not value:
+                    raise ValueError(f"Missing {key} in Record!{col}{number}. Check saved formula results.")
+                record[key] = value.upper() if key == "LOCATION_CODE" else value
+            serial = record["SN"].casefold()
+            if serial in records:
+                raise ValueError(f"Duplicate serial in Record!A{number}: {values[0]}")
+            records[serial] = record
+    if not records:
+        raise ValueError("No serial numbers found in Record column A starting at row 4.")
+    return records
 
 
 def GetFirstRedErrorCode(main_form, phenomenon_value,
                          failure_code,
                          duty_code, reason_code, handling, duty_department,
-                         log_fn, status_fn, *, test_mode):
+                         log_fn, status_fn, *, test_mode, location_code):
     '''
     UI flow to detect red row, click it, read error code, open Repair Window, fill details, and submit.
     
@@ -502,8 +495,6 @@ def GetFirstRedErrorCode(main_form, phenomenon_value,
             log_fn("  └ ⚠ Add button not found — skipping", AMBER)
             raise RuntimeError("Add button unavailable")
 
-        codes = read_codes()
-        check_availability(codes)
         add_btn.click()
         log_fn("  │ ✓ Add clicked · waiting for Repair Window...", GREEN)
 
@@ -530,39 +521,37 @@ def GetFirstRedErrorCode(main_form, phenomenon_value,
         if edit:
             time.sleep(0.2)
             edit.type_keys("^a{BACKSPACE}")
-            edit.type_keys(failure_code)
+            edit.set_edit_text(failure_code)
+            if edit.window_text().strip() != failure_code:
+                raise RuntimeError("Failure Code verification failed")
             edit.type_keys("{ENTER}")
             log_fn("  │  └ ✓ Failure Code set", GREEN)
         else:
-            log_fn("  │  └ ✗ Failure Code field not found", RED_ERR)
+            raise RuntimeError("Failure Code field missing")
 
         # 7c Location Code
         loc_edit = FocusLocationCode(rform)
         if not loc_edit:
             raise RuntimeError("Location Code field not found")
-        with choose_location(codes, preview=test_mode, workbook=WORKBOOK) as (location_code, uses):
-            try:
-                loc_edit.set_edit_text(location_code)
-                log_fn("  │  └ ✓ Location Code set", GREEN)
-            except Exception as e:
-                log_fn(f"  │  └ ⚠ set_edit_text failed: {e} · trying clipboard", AMBER)
-                import pyperclip
-                pyperclip.copy(location_code)
-                loc_edit.click_input()
-                time.sleep(0.1)
-                loc_edit.type_keys("^a^v")
-                log_fn("  │  └ ✓ Location Code set via clipboard", GREEN)
-            if loc_edit.window_text().strip() != location_code:
-                raise RuntimeError("Location Code verification failed")
-        usage = "preview" if test_mode else f"use {uses}/2"
-        log_fn(f"  Location: {location_code} ({usage})", GREEN)
+        try:
+            loc_edit.set_edit_text(location_code)
+        except Exception as e:
+            log_fn(f"  │  └ ⚠ set_edit_text failed: {e} · trying clipboard", AMBER)
+            import pyperclip
+            pyperclip.copy(location_code)
+            loc_edit.click_input()
+            time.sleep(0.1)
+            loc_edit.type_keys("^a^v")
+        if loc_edit.window_text().strip() != location_code:
+            raise RuntimeError("Location Code verification failed")
+        log_fn(f"  Location: {location_code} (Excel column F)", GREEN)
 
         # 7d Duty
         log_fn("  │ [7d] Filling Duty fields...", BLUE)
         FillDutyCombos(rform, duty_code, reason_code, handling, duty_department, log_fn)
 
         status_fn("CANCELLING TEST" if test_mode else "SUBMITTING", AMBER)
-        complete_repair(rform, main_form, log_fn, test_mode=test_mode)
+        complete_repair(rform, log_fn, test_mode=test_mode)
 
 
     except Exception as e:
@@ -575,21 +564,20 @@ def GetFirstRedErrorCode(main_form, phenomenon_value,
 # ============================================================
 #  MAIN PROCESS
 # ============================================================
-def RunRepairProcess(sn, log_fn, status_fn, *, test_mode):
+def RunRepairProcess(sn, log_fn, status_fn, *, test_mode, record, batch=False):
     '''
     Main process to run the repair workflow.
     
     '''
     try:
-        cfg = read_config()
-        phenomenon_value = cfg["PHENOMENON_VALUE"]
-        failure_code     = cfg["FAILURE_CODE"]
-        duty_code        = cfg["DUTY_CODE"]
-        reason_code      = cfg["REASON_CODE"]
-        handling         = cfg["HANDLING"]
-        duty_department  = cfg["DUTY_DEPARTMENT"]
+        phenomenon_value = record["PHENOMENON_VALUE"]
+        failure_code     = record["FAILURE_CODE"]
+        duty_code        = record["DUTY_CODE"]
+        reason_code      = record["REASON_CODE"]
+        handling         = record["HANDLING"]
+        duty_department  = record["DUTY_DEPARTMENT"]
 
-        log_fn(f"· Config loaded:", BLUE)
+        log_fn(f"· Excel record loaded:", BLUE)
         log_fn(f"  Phenomenon : {phenomenon_value}", TEXT_SEC)
         log_fn(f"  Failure    : {failure_code}", TEXT_SEC)
         log_fn(f"  Duty Code  : {duty_code}", TEXT_SEC)
@@ -609,6 +597,10 @@ def RunRepairProcess(sn, log_fn, status_fn, *, test_mode):
             top_level_only=True,
             visible_only=True,
         )
+        if batch:
+            repair_windows = [w for w in repair_windows if w.class_name() != "TfrmMain"]
+            if len(repair_windows) > 1:
+                raise RuntimeError("Multiple Repair-Rev windows open. Keep only the serial entry window open.")
         if not repair_windows:
             raise RuntimeError("Repair-Rev window not found")
 
@@ -626,7 +618,11 @@ def RunRepairProcess(sn, log_fn, status_fn, *, test_mode):
         # ── กรอก SN ──────────────────────────────────────────
         log_fn("· Filling serial number...", BLUE)
         sn_input = input_form.child_window(class_name="TEdit", found_index=0)
+        if batch:
+            sn_input.wait("ready", timeout=5)
         sn_input.set_edit_text(sn)
+        if batch and sn_input.window_text().strip().casefold() != sn.casefold():
+            raise RuntimeError("Serial number verification failed")
         log_fn("✓ Serial number filled", GREEN)
 
         # ── Click Repair ─────────────────────────────────────
@@ -639,7 +635,7 @@ def RunRepairProcess(sn, log_fn, status_fn, *, test_mode):
         # ── รอ TfrmMain ──────────────────────────────────────
         status_fn("LOADING", AMBER)
         log_fn("· Waiting for main form...", BLUE)
-        main_window = WaitForMainForm(timeout=10)
+        main_window = WaitForMainForm(timeout=10, process=window.process_id() if batch else None)
         repair_app  = Application(backend="win32").connect(handle=main_window.handle)
         repair_form = repair_app.window(handle=main_window.handle)
         repair_form.set_focus()
@@ -653,28 +649,44 @@ def RunRepairProcess(sn, log_fn, status_fn, *, test_mode):
             repair_form, phenomenon_value,
             failure_code,
             duty_code, reason_code, handling, duty_department,
-            log_fn, status_fn, test_mode=test_mode
+            log_fn, status_fn, test_mode=test_mode,
+            location_code=record["LOCATION_CODE"],
         )
 
         # ── Result ───────────────────────────────────────────
         log_fn("━" * 42, AMBER)
+        status_fn("CHANGING SERIAL", AMBER)
+        log_fn(f"{sn}: Clicking Change.", BLUE)
+        change = repair_form.child_window(title_re=r"(?i)^&?Change\s*$")
+        try:
+            change.wait("ready", timeout=5)
+            change.click()
+        except Exception as exc:
+            raise RuntimeError(f"Could not click Change for {sn}: {exc}") from exc
+        try:
+            sn_input.wait("ready", timeout=8)
+            input_form.child_window(
+                title="Repair", class_name="TBitBtn", found_index=0
+            ).wait("ready", timeout=5)
+        except Exception as exc:
+            raise RuntimeError(f"Serial entry not ready after Change for {sn}: {exc}") from exc
+        log_fn("Change clicked. Serial entry ready.", GREEN)
         if not red_row_exists:
             outcome, color = "NO DEFECT FOUND", GREEN
             code = "None"
         elif test_mode:
             outcome, color = "TEST COMPLETE", BLUE
         else:
-            status_fn("CHECKING RESULT", AMBER)
-            outcome, color = repair_outcome(repair_form, input_form)
+            outcome, color = "OK CLICKED", GREEN
         log_fn(f"{sn}  /  {outcome}", color)
         status_fn(outcome, color)
         code = code or "Unreadable"
-        return code
+        return code, outcome
 
     except Exception as e:
         log_fn(f"✗ EXCEPTION : {e}", RED_ERR)
         status_fn("FAILED", RED_ERR)
-        return False
+        return False, "FAILED"
 
 
 # ============================================================
@@ -748,7 +760,7 @@ class RepairGUI:
                              activeforeground=TEXT_PRI, cursor="hand2", relief="flat",
                              bd=0, padx=8, pady=4, disabledforeground=TEXT_MONO)
 
-        header = row(self.root, 18, 24)
+        header = row(self.root, 8, 24)
         mark = tk.Canvas(header, width=34, height=34, bg=BG_PAGE, highlightthickness=0)
         mark.pack(side="left", padx=(0, 12))
         mark.create_oval(2, 2, 32, 32, outline=BLUE, width=2)
@@ -758,15 +770,15 @@ class RepairGUI:
         self.clock_lbl.pack(side="right")
         self._tick_clock()
 
-        self.status_card = row(self.root, 18, 24)
+        self.status_card = row(self.root, 8, 24)
         self.status_card.config(bg=STATUS_BG[BLUE])
         self.accent = tk.Frame(self.status_card, width=4, bg=BLUE)
         self.accent.pack(side="left", fill="y")
         self.status_inner = tk.Frame(self.status_card, bg=STATUS_BG[BLUE])
-        self.status_inner.pack(fill="x", padx=20, pady=15)
+        self.status_inner.pack(fill="x", padx=20, pady=7)
         self.status_lbl = label(self.status_inner, "Ready", self.f_status, BLUE_HOVER)
         self.status_lbl.pack(anchor="w")
-        self.hint = label(self.status_inner, "Scan a serial number to begin.", self.f_label)
+        self.hint = label(self.status_inner, "Import Excel to begin.", self.f_label)
         self.hint.pack(anchor="w", pady=(3, 0))
 
         details = row(self.root, 2, 24)
@@ -775,7 +787,7 @@ class RepairGUI:
 
         def detail(column, title):
             group = tk.Frame(details, bg=BG_PANEL)
-            group.grid(row=0, column=column, sticky="ew", padx=20, pady=12)
+            group.grid(row=0, column=column, sticky="ew", padx=20, pady=6)
             label(group, title, self.f_badge, TEXT_SEC).pack(anchor="w")
             value = label(group, "?", self.f_value)
             value.pack(fill="x", pady=(4, 0))
@@ -784,7 +796,7 @@ class RepairGUI:
         self.last_sn = detail(0, "SCANNED SERIAL")
         self.result_lbl = detail(1, "DETECTED DEFECT")
 
-        modes = row(self.root, 20, 24)
+        modes = row(self.root, 10, 24)
         self.test_mode = tk.BooleanVar(value=True)
         self.mode_buttons = []
         for value in (True, False):
@@ -797,7 +809,7 @@ class RepairGUI:
                         padx=(0, 3) if value else (3, 0))
             self.mode_buttons.append(button)
 
-        caption = row(self.root, 16, 24)
+        caption = row(self.root, 8, 24)
         label(caption, "Serial number", self.f_btn).pack(side="left")
         label(caption, "Press Enter to run", self.f_label, TEXT_SEC).pack(side="right")
         scan = row(self.root, 7, 24)
@@ -817,11 +829,46 @@ class RepairGUI:
         self.sn_entry.bind("<Return>", self._on_scan)
         self._style_mode()
 
+        self.records = {}
+        excel = row(self.root, 6, 16)
+        self.import_btn = action(excel, "Import Excel", self._import_excel)
+        self.import_btn.pack(side="left")
+        self.source = label(excel, "No workbook selected", self.f_label, TEXT_SEC)
+        self.source.pack(side="left", padx=10)
+        self.sheet_panel = tk.Frame(self.root, bg=BG_PANEL)
+        self.columns = [
+            ("SN", "Serial number", 132), ("DESCRIPTION", "Reason", 155),
+            ("FAILURE_CODE", "Failure", 74), ("LOCATION_CODE", "Location code (F)", 205),
+            ("DUTY_DEPARTMENT", "Dept.", 65), ("HANDLING", "Handling", 90),
+        ]
+        style = ttk.Style()
+        style.configure("Records.Treeview", font=self.f_label, rowheight=25)
+        style.configure("Records.Treeview.Heading", font=self.f_btn)
+        style.map("Records.Treeview", background=[("selected", BLUE_HOVER)],
+                  foreground=[("selected", "white")])
+        self.table = ttk.Treeview(self.sheet_panel, show="headings", selectmode="browse",
+                                  columns=[k for k, _, _ in self.columns], style="Records.Treeview")
+        for key, title, width in self.columns:
+            self.table.heading(key, text=title, anchor="w")
+            self.table.column(key, width=width, minwidth=width)
+        vertical = ttk.Scrollbar(self.sheet_panel, command=self.table.yview)
+        horizontal = ttk.Scrollbar(self.sheet_panel, orient="horizontal", command=self.table.xview)
+        self.table.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        self.table.grid(row=0, column=0, sticky="nsew")
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.sheet_panel.columnconfigure(0, weight=1)
+        self.table.tag_configure("alternate", background="#F1F5F9")
+        self.table.bind("<<TreeviewSelect>>", self._pick_serial)
+        self.preview = label(self.sheet_panel, "", self.f_label)
+        self.preview.configure(justify="left", wraplength=565)
+        self.preview.grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=5)
+        self.sn_var.trace_add("write", self._preview_serial)
+        self.root.bind("<Configure>", self._size_records)
         tools = row(self.root, 6, 16)
+        self.tools_row = tools
         self.reset_btn = action(tools, "Reset screen", self._reset)
         self.reset_btn.pack(side="left")
-        self.locations_btn = action(tools, "Reset location usage", self._reset_locations)
-        self.locations_btn.pack(side="right")
         tk.Frame(self.root, bg=BORDER, height=1).pack(fill="x", padx=24, pady=(14, 0))
         lh = row(self.root, 8, 24)
         label(lh, "Activity log", self.f_btn).pack(side="left")
@@ -862,7 +909,12 @@ class RepairGUI:
                           bg=BG_PANEL, selectcolor=STATUS_BG[color],
                           highlightthickness=1, highlightbackground=color if selected else BORDER,
                           fg=STATUS_TEXT[color] if selected else TEXT_SEC, disabledforeground=TEXT_SEC)
-        self.run_btn.config(text="Run test" if testing else "Run repair")
+        if getattr(self, "records", None):
+            self.run_btn.config(text="Test all" if testing else "Repair all")
+        else:
+            self.run_btn.config(text="Run test" if testing else "Run repair")
+        if getattr(self, "records", None) and not self.sn_var.get().strip():
+            self._preview_serial()
         self.sn_entry.focus_set()
 
     def _tick_clock(self):
@@ -871,19 +923,26 @@ class RepairGUI:
 
     def _set_ready(self):
         self.running = False
+        self.batch = False
+        self._style_mode()
         self.sn_entry.config(state="normal")
-        self.run_btn.config(state="normal", bg=BLUE)
+        self.run_btn.config(state="normal" if self.records else "disabled", bg=BLUE)
         self.reset_btn.config(state="normal")
-        self.locations_btn.config(state="normal")
+        self.import_btn.config(state="normal")
+        self.table.state(["!disabled"])
         for button in self.mode_buttons:
             button.config(state="normal")
 
     def _set_busy(self):
         self.running = True
         self.sn_entry.config(state="disabled")
-        self.run_btn.config(state="disabled", bg=BORDER, disabledforeground=TEXT_PRI)
+        if self.batch:
+            self.run_btn.config(text="Stop after row", state="normal", bg=AMBER)
+        else:
+            self.run_btn.config(state="disabled", bg=BORDER, disabledforeground=TEXT_PRI)
         self.reset_btn.config(state="disabled")
-        self.locations_btn.config(state="disabled")
+        self.import_btn.config(state="disabled")
+        self.table.state(["disabled"])
         for button in self.mode_buttons:
             button.config(state="disabled")
 
@@ -919,12 +978,14 @@ class RepairGUI:
 
     def _set_status(self, text, color=GREEN):
         hints = {
-            "READY": "Scan a serial number to begin.",
-            "REPAIR SUBMITTED": "Back at serial entry. Ready for the next scan.",
-            "CHECK REPAIR-REV": "Finish clicked. Verify the record before scanning again.",
+            "READY": "Run all or scan a serial number." if self.records else "Import Excel to begin.",
+            "OK CLICKED": "Back at serial entry. Ready for the next scan.",
+            "CHANGING SERIAL": "Waiting for Repair-Rev to return to serial entry.",
             "NO DEFECT FOUND": "No red row detected. No repair submitted.",
             "FAILED": "Check the log and Repair-Rev before retrying.",
-            "TEST COMPLETE": "Cancelled as planned. No repair submitted or location used.",
+            "TEST COMPLETE": "Cancelled as planned. No repair submitted.",
+            "BATCH COMPLETE": "All imported rows processed. See the activity log for results.",
+            "BATCH STOPPED": "Run again to continue with the remaining rows.",
         }
         def update():
             accent = color if text in hints else BLUE
@@ -940,71 +1001,152 @@ class RepairGUI:
     def _set_result(self, text, color=TEXT_SEC):
         self.root.after(0, lambda: self.result_lbl.config(text=text, fg=color))
 
+    def _import_excel(self):
+        path = filedialog.askopenfilename(
+            parent=self.root, title="Select repair records",
+            filetypes=[("Excel workbooks", "*.xlsx *.xlsm")],
+        )
+        if not path:
+            return
+        try:
+            records = read_repair_records(path)
+        except Exception as exc:
+            messagebox.showerror("Import Excel", f"Import failed. Current data unchanged.\n{exc}", parent=self.root)
+            return
+        self.records = records
+        self.pending = {mode: dict(records) for mode in (True, False)}
+        self.source.config(text=f"{len(records)} records  ·  {Path(path).name}")
+        self.table.delete(*self.table.get_children())
+        for i, (serial, record) in enumerate(records.items()):
+            self.table.insert("", "end", iid=serial, tags=("alternate",) if i % 2 else (),
+                              values=[record[k] or "—" for k, _, _ in self.columns])
+        self.sheet_panel.pack(fill="x", padx=24, pady=(4, 0), before=self.tools_row)
+        self._size_records()
+        self.sn_var.set("")
+        self._set_ready()
+        self.sn_entry.focus_set()
+        self._set_status("READY", BLUE)
+        self._log(f"Imported {len(records)} records from {path}. Run all in Excel order or press Enter for one serial.", GREEN)
+
+    def _next_record(self):
+        return next(iter(self.pending[self.test_mode.get()].values()), None)
+
+    def _size_records(self, event=None):
+        if event is not None and event.widget is not self.root:
+            return
+        if self.records:
+            rows = max(2, min(8, (self.root.winfo_height() - 660) // 25))
+            self.table.configure(height=min(rows, len(self.records)))
+            self.preview.configure(wraplength=max(550, self.root.winfo_width() - 75))
+
+    def _preview_serial(self, *_):
+        serial = self.sn_var.get().strip().casefold()
+        record = self.records.get(serial)
+        if not record:
+            self.table.selection_remove(*self.table.selection())
+            if self.records:
+                upcoming = self._next_record()
+                if serial:
+                    text = "Serial not found in workbook"
+                elif upcoming:
+                    text = (f"Next on Run: {upcoming['SN']}  ·  {upcoming['DESCRIPTION']}  ·  "
+                            f"{upcoming['LOCATION_CODE']}    |    Enter runs one row")
+                else:
+                    text = "End of Excel records for this mode."
+                self.preview.config(text=text)
+            return
+        if self.table.selection() != (serial,):
+            self.table.selection_set(serial)
+            self.table.see(serial)
+        self.preview.config(text=(
+            f"{record['PHENOMENON_VALUE']}  ·  {record['DESCRIPTION']} ({record['FAILURE_CODE']})"
+            f"     Location: {record['LOCATION_CODE']}\n"
+            f"Duty: {record['DUTY_CODE']}  ·  {record['DUTY_DEPARTMENT']}     "
+            f"Reason code: {record['REASON_CODE']}     Handling: {record['HANDLING']}"
+        ))
+
+    def _pick_serial(self, event):
+        selection = self.table.selection()
+        if self.running or not selection:
+            return
+        sn = self.records[selection[0]]["SN"]
+        if self.sn_var.get().strip().casefold() == sn.casefold():
+            return
+        self.sn_var.set(sn)
+        self.sn_entry.focus_set()
+        self.sn_entry.selection_range(0, "end")
+
     def _on_scan(self, event):
         if self.running:
+            if self.batch and event is None:
+                self.stop_requested = True
+                self.run_btn.config(text="Stopping…", state="disabled")
             return
-        sn = self.sn_var.get().strip()
-        if not sn:
-            self._log("No serial number entered", RED_ERR)
+        if not self.records:
+            self._log("Import Excel before running.", AMBER)
             return
+        self.batch = event is None
+        self.stop_requested = False
+        self._run_row()
 
+    def _run_row(self):
+        sn = self.sn_var.get().strip()
+        if self.batch or not sn:
+            upcoming = self._next_record()
+            if not upcoming:
+                self._log("End of Excel records for this mode.", BLUE)
+                return
+            sn = upcoming["SN"]
+            self.sn_var.set(sn)
+            if self.batch:
+                index = len(self.records) - len(self.pending[self.test_mode.get()]) + 1
+                self._log(f"Excel {index}/{len(self.records)} · {sn}", BLUE)
+        record = self.records.get(sn.casefold())
+        if record is None:
+            self._log(f"Serial {sn} missing from imported Excel records.", RED_ERR)
+            return
+        sn = record["SN"]
         test_mode = self.test_mode.get()
         self.last_sn.config(text=sn)
         self._set_busy()
-        self._log("TEST - Cancel" if test_mode else "REAL - OK + Finish", AMBER)
+        self._log("TEST - Cancel + Change" if test_mode else "REAL - OK + Change", AMBER)
         self._set_status("RUNNING...", AMBER)
         self._set_result("—", TEXT_SEC)
 
         def worker():
-            code = RunRepairProcess(
+            code, outcome = RunRepairProcess(
                 sn=sn,
+                record=record,
+                batch=self.batch,
                 log_fn=self._log,
                 status_fn=self._set_status,
                 test_mode=test_mode,
             )
             self._set_result(code or "-", TEXT_PRI)
-            self.root.after(0, self._after_process)
+            self.root.after(0, self._after_process, sn, test_mode, outcome)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _after_process(self):
-        self.sn_var.set("")
+    def _after_process(self, sn, test_mode, outcome):
+        completed = outcome in ("TEST COMPLETE", "OK CLICKED", "NO DEFECT FOUND")
+        if completed:
+            self.pending[test_mode].pop(sn.casefold(), None)
+            self.sn_var.set("")
+        if self.batch and completed:
+            if not self.pending[test_mode]:
+                self._set_status("BATCH COMPLETE", GREEN)
+                self._log("All Excel rows processed.", GREEN)
+            elif self.stop_requested:
+                self._set_status("BATCH STOPPED", AMBER)
+            else:
+                self._run_row()
+                return
+        elif self.batch:
+            self._log(f"Batch paused at {sn}. Check Repair-Rev before retrying.", AMBER)
         self._set_ready()
         self.sn_entry.focus_set()
+        self.sn_entry.selection_range(0, "end")
 
-
-    def _reset_locations(self):
-        if self.running:
-            return
-        title = "Reset location usage"
-        self._log("Location reset requested", AMBER)
-        try:
-            if not reset_password.PASSWORD_FILE.is_file():
-                self._log("Location reset denied - no password configured", RED_ERR)
-                messagebox.showwarning(title, "Reset is locked. Ask your supervisor to set up "
-                                       "the reset password.", parent=self.root)
-                return
-            password = simpledialog.askstring(title, "Enter the reset password:",
-                                              show="*", parent=self.root)
-            if password is None:
-                self._log("Location reset cancelled", TEXT_SEC)
-                return
-            if not reset_password.verify(password):
-                self._log("Location reset denied - incorrect password", RED_ERR)
-                messagebox.showerror(title, "Incorrect password. No usage changed.", parent=self.root)
-                return
-            if not messagebox.askyesno(
-                    title, "Set every location to 0 (Unused) for everyone using this workbook?",
-                    default=messagebox.NO, parent=self.root):
-                self._log("Location reset cancelled at confirmation", TEXT_SEC)
-                return
-            codes = read_codes()
-            reset_locations(workbook=WORKBOOK)
-        except Exception as exc:
-            self._log(f"Location reset failed: {exc}", RED_ERR)
-            return
-        self._reset()
-        self._log(f"Location reset complete - {len(codes)} codes set to 0 (Unused)", GREEN)
 
     def _reset(self):
         if self.running:
@@ -1023,26 +1165,5 @@ class RepairGUI:
 # ============================================================
 if __name__ == "__main__":
     root = tk.Tk()
-    if "--setup-reset-password" in sys.argv:
-        root.withdraw()
-        title = "Set location reset password"
-        try:
-            if reset_password.PASSWORD_FILE.exists():
-                raise FileExistsError
-            password = simpledialog.askstring(title, "New password (at least 8 characters):",
-                                              show="*", parent=root)
-            if password is not None:
-                confirmation = simpledialog.askstring(title, "Confirm new password:",
-                                                      show="*", parent=root)
-                if confirmation is not None:
-                    reset_password.configure(password, confirmation)
-                    messagebox.showinfo(title, "Password saved. Location counts unchanged.", parent=root)
-        except FileExistsError:
-            messagebox.showwarning(title, "A reset password is already configured.", parent=root)
-        except (ValueError, OSError) as exc:
-            messagebox.showerror(title, str(exc), parent=root)
-        finally:
-            root.destroy()
-    else:
-        app = RepairGUI(root)
-        root.mainloop()
+    app = RepairGUI(root)
+    root.mainloop()
